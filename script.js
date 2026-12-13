@@ -46,6 +46,8 @@ async function loadBase() {
     q(sb.from('products').select('*').order('created_at', {ascending:false}).limit(1000)),
     q(sb.from('settings').select('*').single())]);
   Object.assign(S, {cats, products, settings});
+  const {data:bn} = await sb.from('banners').select('*').order('sort').order('id');  // empty until banners.sql is run
+  S.banners = bn || [];
   const {data:sold} = await sb.rpc('sold_counts');  // empty until update.sql is run
   S.sold = Object.fromEntries((sold || []).map(x => [x.product_id, x.sold]));
 }
@@ -88,13 +90,16 @@ function picture(p, i = 0) {
   const n = catIndex(p.category_id), c = COLORS[(n + i) % COLORS.length], c2 = COLORS[(n + i + 2) % COLORS.length], icon = S.cats[n]?.icon || '🛍️';
   return 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 500"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="${c}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs><rect width="400" height="500" fill="url(#g)"/><circle cx="200" cy="250" r="140" fill="#fff" opacity=".28"/><text x="200" y="305" font-size="150" text-anchor="middle">${esc(icon)}</text></svg>`);
 }
-const link = (p, slug) => location.href.split('#')[0].replace('admin.html', 'index.html') + '#/product/' + p.id + (slug ? '/' + slug : '');
+const onWeb = () => /^https?:$/.test(location.protocol) && !/^(localhost|127\.)/.test(location.hostname);
+const siteBase = () => onWeb() ? location.origin + '/' : location.href.split('#')[0].replace('admin.html', 'index.html');
+// on the live site a product link is /p/<id>, a real page that Google and WhatsApp can read
+const link = (p, slug) => onWeb() ? location.origin + '/p/' + p.id + (slug ? '?s=' + encodeURIComponent(slug) : '') : siteBase() + '#/product/' + p.id + (slug ? '/' + slug : '');
 function card(p, st) {
   const price = priceFor(p, st), off = Math.round((1 - price / p.mrp) * 100), slug = st?.slug || '', wished = S.wish.includes(p.id);
   return `<article class="card">${off > 0 ? `<span class="badge">${off}% OFF</span>` : ''}
     <button class="heart" data-a="wish" data-id="${p.id}" aria-label="Wishlist">${wished ? '♥' : '♡'}</button>
     <a class="frame" href="#/product/${p.id}${slug ? '/' + slug : ''}"><img class="pic" loading="lazy" src="${esc(picture(p))}" alt="${esc(p.name)}"></a>
-    <div class="body"><small>${esc(p.brand)}</small><h3>${esc(p.name)}</h3><div><span class="price">${inr(price)}</span>${off > 0 ? `<del>${inr(p.mrp)}</del>` : ''}</div>${S.sold[p.id] ? `<span class="sold">🛍️ ${S.sold[p.id]} bought</span>` : ''}
+    <div class="body"><small>${esc(p.brand)}</small><h3><a href="#/product/${p.id}${slug ? '/' + slug : ''}">${esc(p.name)}</a></h3><div><span class="price">${inr(price)}</span>${off > 0 ? `<del>${inr(p.mrp)}</del>` : ''}</div>${S.sold[p.id] ? `<span class="sold">🛍️ ${S.sold[p.id]} bought</span>` : ''}
     <button data-a="add" data-id="${p.id}" data-s="${esc(slug)}" ${p.stock < 1 ? 'disabled' : ''}>${p.stock < 1 ? 'Sold out' : t('add')}</button><button class="alt" data-a="share" data-id="${p.id}" data-s="${esc(slug)}">📤 Share</button></div></article>`;
 }
 const grid = (a, st) => a.length ? `<div class="grid">${a.map(p => card(p, st)).join('')}</div>` : '<p class="box">Nothing here yet 🌈</p>';
@@ -119,7 +124,7 @@ const deliveryText = () => S.settings.free_delivery ? 'Free delivery across Indi
 const cartLines = async () => Promise.all(S.cart.filter(i => prod(i.id)).map(async i => { const st = await store(i.slug); return {...i, p:prod(i.id), unit:priceFor(prod(i.id), st)}; }));
 const needLogin = () => !sb ? '<div class="box"><h3>🔑 Connect Supabase to use this page</h3><p>Add your project URL and anon key at the top of script.js, and run schema.sql in Supabase.</p></div>' : authForms();
 const authForms = () => `<div class="two"><form id="login" class="box"><h3>👋 Log in</h3>${field('email','Email','','required type="email"')}${field('password','Password','','required type="password"')}<button>Log in</button><button type="button" class="alt" data-a="forgot">Forgot password?</button></form>
-  <form id="register" class="box"><h3>🎉 Create account</h3>${field('name','Full name')}${field('phone','Indian mobile number','',PHONE)}${field('email','Email','','required type="email"')}${field('password','Password (6+ characters)','','required type="password" minlength="6"')}<button class="teal">Register</button></form></div>`;
+  <form id="register" class="box"><h3>🎉 Create account</h3>${field('name','Full name')}${field('phone','Indian mobile number','',PHONE)}${field('email','Email','','required type="email"')}${field('password','Password (6+ characters)','','required type="password" minlength="6"')}<small>By creating an account you agree to our <a href="terms.html" target="_blank" rel="noopener">Terms &amp; Conditions</a> and <a href="privacy.html" target="_blank" rel="noopener">Privacy Policy</a>.</small><button class="teal">Register</button></form></div>`;
 
 /* ---------- pages (each returns HTML) ---------- */
 const pages = {
@@ -130,7 +135,8 @@ const pages = {
     const recommended = [...live].sort((a, b) => liked.has(b.category_id) - liked.has(a.category_id));
     const brands = [...new Set(live.map(p => p.brand).filter(Boolean))].slice(0, 12);
     const s = S.settings;
-    return `<section class="hero"><div class="copy"><h1>${esc(s.banner_title)}</h1><p>${esc(s.banner_text)}</p>
+    const slider = (S.banners || []).length ? `<div class="slider" id="slider">${S.banners.map(b => { const img = `<img src="${esc(b.image)}" alt="" loading="lazy">`; return b.link ? `<a class="slide" href="${esc(b.link)}">${img}</a>` : `<div class="slide">${img}</div>`; }).join('')}</div>` : '';
+    return `${slider}<section class="hero"><div class="copy"><h1>${esc(s.banner_title)}</h1><p>${esc(s.banner_text)}</p>
       <a class="btn sun" href="#/shop">${t('shopnow')} →</a> <a class="btn alt" href="#/reseller">${t('become')}</a></div>
       ${s.banner_image ? `<img class="banner-img" src="${esc(s.banner_image)}" alt="">` : '<span class="float a">🛍️</span><span class="float b">👟</span><span class="float c">🎧</span>'}</section>
     <div class="promos"><a class="promo g2" href="#/shop"><b>Delivery 🚚</b>${deliveryText()}</a><a class="promo g1" href="#/reseller"><b>Earn from home 💰</b>No stock needed</a><a class="promo g3" href="#/orders"><b>Track live 📦</b>Every order, every step</a></div>
@@ -197,9 +203,10 @@ const pages = {
     if (!S.user) return '<h2>Log in to checkout</h2>' + needLogin();
     const lines = await cartLines(); if (!lines.length) return pages.cart();
     const total = lines.reduce((s, i) => s + i.unit * i.qty, 0), a = S.profile.address || {};
+    const dues = await myDues();
     const noCod = lines.some(i => i.p.cod_allowed === false);
     const noPay = noCod && !S.settings.online_enabled && !S.settings.pay_link && !S.settings.installments_enabled;
-    return `<h2>Checkout</h2><div id="shipinfo" class="box">${S.settings.shiprocket_enabled ? 'Enter your 6-digit pincode to see the delivery charge.' : summary(total, delivery(total))}</div>
+    return `<h2>Checkout</h2>${duesBox(dues)}<div id="shipinfo" class="box">${S.settings.shiprocket_enabled ? 'Enter your 6-digit pincode to see the delivery charge.' : summary(total, delivery(total))}</div>
     <form id="order" class="box"><h3>📍 Delivery address</h3>${field('name','Full name', a.name || S.profile.name)}${field('phone','Mobile', a.phone || S.profile.phone, PHONE)}${field('alt_phone','Alternate mobile (optional)', a.alt_phone, 'pattern="[6-9][0-9]{9}" inputmode="numeric" maxlength="10"')}
       ${field('pin','Pincode (6 digits)', a.pin, 'required pattern="[1-9][0-9]{5}" inputmode="numeric" maxlength="6"')}${field('state','State', a.state || 'Kerala')}${field('city','City / town (filled from pincode)', a.city)}
       ${field('house','House / flat / building no.', a.house || a.line, 'required maxlength="120"')}${field('area','Road name / area / colony', a.area, 'required maxlength="120"')}${field('landmark','Landmark (optional), e.g. near mosque or school', a.landmark, 'maxlength="80"')}
@@ -208,12 +215,13 @@ const pages = {
       ${S.settings.installments_enabled ? `<fieldset class="plans"><legend>Payment plan</legend>
         <label><input type="radio" name="plan" value="full" checked> Pay Full Amount</label>
         <label><input type="radio" name="plan" value="installment"> 3-Part Installment (60% Now, 0% Interest)</label></fieldset><div id="instbox"></div>` : ''}
-      <label id="paylabel">Payment method<br><select name="pay">${noCod ? '' : '<option value="cod">💵 Cash on Delivery (COD)</option>'}${S.settings.online_enabled ? '<option value="online">💳 Online Payment (Prepaid): UPI, card, net banking</option>' : ''}${S.settings.pay_link ? '<option value="link">🔗 Prepaid via Razorpay payment link</option>' : ''}</select></label>${noCod ? '<p class="pill" style="background:#fff0d6;color:#8a4b00">Cash on Delivery is not available for an item in your cart. Pay online.</p>' : ''}${noPay ? '<p><b>Online payment is not set up yet. Please contact us.</b></p>' : ''}<button class="teal" data-block="${noPay ? 1 : ''}" ${noPay || S.settings.shiprocket_enabled ? 'disabled' : ''}>Place order</button></form>`;
+      <label id="paylabel">Payment method<br><select name="pay">${noCod ? '' : '<option value="cod">💵 Cash on Delivery (COD)</option>'}${S.settings.online_enabled ? '<option value="online">💳 Online Payment (Prepaid): UPI, card, net banking</option>' : ''}${S.settings.pay_link ? '<option value="link">🔗 Prepaid via Razorpay payment link</option>' : ''}</select></label>${noCod ? '<p class="pill" style="background:#fff0d6;color:#8a4b00">Cash on Delivery is not available for an item in your cart. Pay online.</p>' : ''}${noPay ? '<p><b>Online payment is not set up yet. Please contact us.</b></p>' : ''}<button class="teal" data-block="${noPay || dues.length ? 1 : ''}" ${noPay || dues.length || S.settings.shiprocket_enabled ? 'disabled' : ''}>Place order</button></form>`;
   },
   async orders () {
     if (!S.user) return needLogin();
     const orders = await q(sb.from('orders').select('*, order_items(*)').eq('user_id', S.user.id).order('id', {ascending:false}));
-    return '<h2>📦 My orders</h2>' + (orders.map(o => `<div class="box"><b>Order ${esc(o.order_no || '#' + o.id)}</b> · ${date(o.created_at)} · <span class="price">${inr(o.total)}</span>
+    const dues = await myDues();
+    return '<h2>📦 My orders</h2>' + duesBox(dues) + (orders.map(o => `<div class="box"><b>Order ${esc(o.order_no || '#' + o.id)}</b> · ${date(o.created_at)} · <span class="price">${inr(o.total)}</span>
       <p><span class="pill">${o.status}</span> ${payLabel(o)}</p>${o.pay_method === 'installment' ? instSchedule(o) : ''}${o.courier_name ? `<p>🚚 ${esc(o.courier_name)}${o.etd ? ' · expected by ' + esc(o.etd) : ''}</p>` : ''}
       ${o.pay_method === 'link' && o.pay_status === 'unpaid' && o.status === 'Order Placed' && S.settings.pay_link ? `<p>Pay exactly <b>${inr(o.total)}</b> and write <b>Order ${o.id}</b> in the payment note. We confirm after checking the payment.</p><a class="btn teal" href="${esc(S.settings.pay_link)}" target="_blank" rel="noopener">Pay with Razorpay</a>` : ''}
       <div class="track">${(STATUSES.indexOf(o.status) < 6 ? STATUSES.slice(0, 6) : [o.status]).map(s => `<span class="${STATUSES.indexOf(s) <= STATUSES.indexOf(o.status) ? 'done' : ''}">${s}</span>`).join('')}</div>
@@ -276,7 +284,7 @@ const pages = {
     if (tab === 'categories') body = `<form id="addcat" class="box row"><input name="icon" placeholder="Icon (emoji)" maxlength="4"><input name="name" placeholder="New category" required><button>Add</button></form>` + table(['Category',''], S.cats.map(c => `<tr><td>${esc(c.icon)} ${esc(c.name)}</td><td><button class="alt" data-a="editcat" data-id="${c.id}">Edit</button><button class="alt" data-a="delcat" data-id="${c.id}">Remove</button></td></tr>`));
     if (tab === 'orders') {
       const [orders, users] = await Promise.all([allOrders(), people()]);
-      body = table(['Order','Items','Deliver to','Reseller','Status'], orders.map(o => { const a = o.address; return `<tr><td>${esc(o.order_no || '#' + o.id)}<br>${date(o.created_at)}<br><b>${inr(o.total)}</b><br>${o.payment_method || ''}${o.pay_method === 'installment' ? `<br><small>💳 ${o.installments_paid}/3 paid · ${esc(o.payment_status || '')}${o.installment_stopped ? ' · stopped' : ''}</small>${o.installments_paid >= 1 && o.installments_paid < 3 && !o.installment_stopped ? `<br><button class="alt" data-a="stopinst" data-id="${o.id}">⛔ Stop future payments</button>` : ''}` : ''}
+      body = table(['Order','Items','Deliver to','Reseller','Status'], orders.map(o => { const a = o.address; return `<tr><td>${esc(o.order_no || '#' + o.id)}<br>${date(o.created_at)}<br><b>${inr(o.total)}</b><br>${o.payment_method || ''}${o.pay_method === 'installment' ? `<br><small>💳 ${o.installments_paid}/3 paid · ${esc(o.payment_status || '')}${o.installment_stopped ? ' · stopped' : ''}</small>${['installment_halted', 'installment_cancelled'].includes(o.payment_status) && o.installments_paid >= 1 && o.installments_paid < 3 && !o.dues_waived && !['Cancelled', 'Returned', 'Refunded'].includes(o.status) ? `<br><b style="color:#c00">⚠️ Dues pending: ${inr((3 - o.installments_paid) * o.installment_amount)}</b> (customer is blocked from new orders)<br><button class="teal" data-a="cleardues" data-id="${o.id}">✅ Dues received</button> <button class="alt" data-a="waivedues" data-id="${o.id}">Waive dues</button>` : ''}${o.installments_paid >= 1 && o.installments_paid < 3 && !o.installment_stopped ? `<br><button class="alt" data-a="stopinst" data-id="${o.id}">⛔ Stop future payments</button>` : ''}` : ''}
         ${o.shiprocket_order_id && o.shiprocket_order_id !== 'pending' ? `<br><small>🚚 ${esc(o.courier_name || '')} · Shiprocket ${esc(o.shiprocket_order_id)}</small>` : S.settings.shiprocket_enabled && !['Cancelled','Returned','Refunded'].includes(o.status) && (o.pay_method === 'cod' || o.pay_status === 'paid' || (o.pay_method === 'installment' && o.installments_paid >= 1)) ? `<br><button class="teal" data-a="ship" data-id="${o.id}">🚚 Send to Shiprocket</button>` : ''}</td>
         <td>${o.order_items.map(i => `${esc(i.name)} × ${i.qty}`).join('<br>')}</td><td>${esc(a.name)}<br>${esc(a.phone)} <a href="https://wa.me/91${esc(a.phone)}?text=${encodeURIComponent('Hello ' + (a.name || '') + ', this is Nammude Kada. Please confirm your order ' + (o.order_no || '#' + o.id) + ' of ' + inr(o.total) + '. Reply YES to confirm.')}" target="_blank" rel="noopener">💬 WhatsApp</a><br>${esc(a.line)}, ${esc(a.city)}, ${esc(a.state)} ${esc(a.pin)}</td>
         <td>${esc(users.find(u => u.id === o.reseller_id)?.store_name || 'Direct')}<br>${inr(o.profit)}</td>
@@ -305,7 +313,11 @@ const pages = {
     }
     if (tab === 'banner') { const s = S.settings;
       body = `<form id="banner" class="box">${field('banner_title','Headline', s.banner_title)}${field('banner_text','Text', s.banner_text)}<label>Banner image (optional)<br><input name="file" type="file" accept="image/*"></label>
-        <label><input type="checkbox" name="remove"> Remove current image</label><button>Save</button></form>`; }
+        <label><input type="checkbox" name="remove"> Remove current image</label><button>Save</button></form>
+        <h3>🖼️ Sliding banners (home page)</h3>
+        <form id="addslide" class="box"><label>Banner image (wide picture, about 1200 × 450)<br><input name="file" type="file" accept="image/*" required></label>
+        <label>Link when tapped (optional, e.g. #/shop or #/product/…)<br><input name="link" placeholder="#/shop"></label><button>Add banner</button></form>`
+        + (S.banners || []).map(b => `<div class="box row"><img src="${esc(b.image)}" alt="" style="width:160px;border-radius:12px"><span>${esc(b.link) || 'no link'}</span><button class="alt" data-a="delslide" data-id="${b.id}">Delete</button></div>`).join('') + ((S.banners || []).length ? '' : '<p class="box">No sliding banners yet. If adding fails, run banners.sql in Supabase first.</p>'); }
     if (tab === 'settings') body = `<form id="shopset" class="box"><h3>⚙️ Shop settings</h3>
       ${field('whatsapp','WhatsApp support number (10 digits)', String(S.settings.whatsapp || '').replace(/^91(?=\d{10}$)/, ''), 'pattern="[6-9][0-9]{9}" inputmode="numeric" maxlength="10"')}
       <label><input type="checkbox" name="installments_enabled" ${S.settings.installments_enabled ? 'checked' : ''}> Offer 3-Part Installment at checkout (60% now, 20% after 30 days, 20% after 60 days; Kerala pincodes, ₹100 to ₹75,000). Needs the two installment Edge Functions and the Razorpay webhook.</label>
@@ -325,6 +337,7 @@ const pages = {
       <label>Category<br><select name="category_id">${S.cats.map(c => `<option value="${c.id}" ${c.id === p.category_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
       ${field('mrp','Regular price', p.mrp, num)}${field('price','Offer price (reseller base price)', p.price, num)}${field('max_price','Maximum reseller price', p.max_price, num)}${field('stock','Stock', p.stock, 'required type="number" min="0"')}
       ${field('weight','Weight in kg, with packing', p.weight ?? 0.5, 'required type="number" min="0.01" max="100" step="0.01"')}${field('length','Length (cm)', p.length ?? 10, 'required type="number" min="1" max="300"')}${field('breadth','Breadth (cm)', p.breadth ?? 10, 'required type="number" min="1" max="300"')}${field('height','Height (cm)', p.height ?? 5, 'required type="number" min="1" max="300"')}
+      <div class="box" id="shipest" style="background:#f4f0ff"><b>🚚 Shipping cost estimate (only you see this)</b><p>Uses the weight and size above. Add roughly this much to your price so shipping is covered.</p><button type="button" class="alt" data-a="shipest">Check shipping cost</button><div id="shipest-out"></div></div>
       <label>Description<br><textarea name="description" rows="3">${esc(p.description)}</textarea></label>${field('specs','Specifications (separate with ;)', p.specs, '')}
       ${field('sizes','Sizes (comma separated)', p.sizes, '')}${field('colors','Colours (comma separated)', p.colors, '')}${field('tags','Home sections: trending,best,new,today,flash,deal', p.tags, '')}
       ${[0, 1, 2].map(i => `<label>📷 Photo ${i + 1}${i ? ' (optional)' : ' (main)'}<br>${p.images?.[i] ? `<img src="${esc(p.images[i])}" alt="" style="width:80px;height:80px;object-fit:cover;border-radius:12px"> <input type="checkbox" name="remove${i}"> Remove<br>` : ''}<input name="photo${i}" type="file" accept="image/*"></label>`).join('')}
@@ -354,7 +367,7 @@ async function render() {
   if (mine !== renderId) return;  // user already moved on
   $('#app').innerHTML = html;
   $('#app').querySelectorAll('[data-a="share"],[data-a="soc"]').forEach(el => photo(prod(el.dataset.id)));
-  chrome(); tick();
+  chrome(); tick(); autoSlide();
   if ($('#order')) refreshShipping();
 }
 function chrome() {
@@ -365,6 +378,19 @@ function chrome() {
   const wa = S.settings.whatsapp;
   $('#wa').hidden = false;
   $('#wa').href = 'https://wa.me/' + (wa || '') + '?text=' + encodeURIComponent('Hi, I need help with my order');
+}
+let slideTimer;
+function autoSlide() {  // swipe works by itself (scroll-snap); this also moves the banners every 4 seconds
+  clearInterval(slideTimer);
+  const el = $('#slider'); if (!el || el.children.length < 2) return;
+  let pause = 0;
+  ['touchstart', 'pointerdown', 'wheel'].forEach(ev => el.addEventListener(ev, () => pause = Date.now() + 8000, {passive:true}));
+  slideTimer = setInterval(() => {
+    if (!document.body.contains(el)) return clearInterval(slideTimer);
+    if (Date.now() < pause) return;
+    const w = el.clientWidth, i = Math.round(el.scrollLeft / w);
+    el.scrollTo({left:(i + 1 >= el.children.length ? 0 : i + 1) * w, behavior:'smooth'});
+  }, 4000);
 }
 function tick() {
   const el = $('#timer'); if (!el) return;
@@ -466,7 +492,7 @@ async function refreshShipping() {
   const btn = f.querySelector('button.teal'), mine = ++shipToken;
   const lines = await cartLines(), sub = lines.reduce((s, i) => s + i.unit * i.qty, 0);
   S.quote = null;
-  if (!S.settings.shiprocket_enabled) { box.innerHTML = summary(sub, delivery(sub)); btn.disabled = !!btn.dataset.block || !showInstallment(f, sub + delivery(sub)); return; }
+  if (!S.settings.shiprocket_enabled) { box.innerHTML = summary(sub, delivery(sub)); btn.disabled = !showInstallment(f, sub + delivery(sub)) || !!btn.dataset.block; return; }
   const block = msg => { box.innerHTML = msg; btn.disabled = true; const ib = $('#instbox'); if (ib) ib.innerHTML = ''; };
   const pin = f.elements.pin.value.trim(), pay = effPay(f);
   if (!/^[1-9][0-9]{5}$/.test(pin)) return block('Enter your 6-digit pincode to see the delivery charge.');
@@ -478,7 +504,7 @@ async function refreshShipping() {
     if (!r.serviceable) return block('❌ ' + esc(r.message));
     S.quote = {id:r.quote_id, pin, pay};
     box.innerHTML = summary(sub, r.delivery_charge, `<p>✅ Delivery available via <b>${esc(r.courier_name)}</b>${r.etd ? ', expected by <b>' + esc(r.etd) + '</b>' : ''}</p>`);
-    btn.disabled = !!btn.dataset.block || !showInstallment(f, sub + r.delivery_charge);
+    btn.disabled = !showInstallment(f, sub + r.delivery_charge) || !!btn.dataset.block;
   } catch (e) { if (mine === shipToken) block('⚠️ ' + esc(e.message)); }
 }
 function onPin(el) {
@@ -512,7 +538,8 @@ function showInstallment(f, total) {  // true when the chosen plan can be placed
   box.innerHTML = `<div class="sum inst"><b>3-Part Installment</b>
     <div><span>Pay Today (60%)</span><b>${inr(today)}</b></div><div><span>After 30 Days (20%)</span><b>${inr(part)}</b></div><div><span>After 60 Days (20%)</span><b>${inr(part)}</b></div>
     <small>0% interest · no extra fees · ₹0 late fee. The two later payments are taken automatically by UPI AutoPay. Amounts are final after any coupon.</small>
-    <label><input type="checkbox" name="consent"> I agree to pay ${inr(part)} after 30 days and ${inr(part)} after 60 days by auto-debit.</label></div>`;
+    <p class="pill" style="background:#ffe9e9;color:#a40000;display:block;border-radius:14px">⚠️ <b>Important notice:</b> you must pay the remaining ${inr(part)} + ${inr(part)} on the due dates. If you cancel the auto-debit or leave any instalment unpaid, you will not be able to buy anything from this website until the dues are cleared, and we may take action under law to recover the amount. <a href="terms.html#installments" target="_blank" rel="noopener">Read the full terms</a>.</p>
+    <label><input type="checkbox" name="consent"> I have read the notice. I agree to pay ${inr(part)} after 30 days and ${inr(part)} after 60 days by auto-debit, and I will not cancel it before the full amount is paid.</label></div>`;
   return true;
 }
 const payLabel = o => o.pay_method === 'cod' ? 'Cash on Delivery' : o.pay_method === 'installment' ? `3-part installment: ${o.installments_paid || 0}/3 paid` : 'Online: ' + o.pay_status;
@@ -571,12 +598,15 @@ const actions = {
   delp: async d => { if (!confirm('Delete this product?')) return; await q(sb.from('products').delete().eq('id', d.id)); await loadBase(); },
   editcat: async d => { const c = S.cats.find(x => x.id === +d.id), name = prompt('Category name', c.name)?.trim(); if (!name) return;
     const icon = prompt('Icon (emoji)', c.icon)?.trim() || c.icon; await q(sb.from('categories').update({name, icon}).eq('id', c.id)); await loadBase(); },
+  delslide: async d => { if (!confirm('Delete this banner?')) return; await q(sb.from('banners').delete().eq('id', +d.id)); await loadBase(); },
   delcat: async d => { if (!confirm('Remove category?')) return; if (S.products.some(p => p.category_id === +d.id)) return toast('Move or delete its products first');
     await q(sb.from('categories').delete().eq('id', d.id)); await loadBase(); },
   close: async d => { if (confirm('The profit becomes withdrawable and returns are closed. Continue?')) await q(sb.rpc('close_return', {p_id:+d.id})); },
   block: async d => { await q(sb.rpc('set_blocked', {p_id:d.id, p_blocked:d.n === 'true'})); S.stores = {}; },
   wd: async d => { if (confirm(d.n + ' this withdrawal?')) await q(sb.from('withdrawals').update({status:d.n}).eq('id', d.id).eq('status', 'Pending')); },
   payinst: d => payInstallment(+d.id),
+  cleardues: async d => { if (!confirm('Confirm you received the full remaining amount for this order?')) return; await q(sb.rpc('admin_clear_dues', {p_order:+d.id})); toast('Marked as fully paid ✅'); },
+  waivedues: async d => { if (!confirm('Waive the dues? The customer can buy again, but the unpaid amount stays unpaid.')) return; await q(sb.rpc('admin_waive_dues', {p_order:+d.id})); toast('Dues waived'); },
   stopinst: async d => { if (!confirm('Stop the remaining auto-debits for this order? Do this before cancelling or returning it.')) return; await fn('create-installment-subscription', {action:'cancel', order_id:+d.id}); toast('Future payments stopped ✅'); },
   ship: async d => { await fn('create-shiprocket-order', {order_id:+d.id}); toast('Sent to Shiprocket ✅'); },
   paid: async d => { if (confirm('Did you see this exact amount in your Razorpay dashboard?')) { await q(sb.rpc('mark_paid', {p_id:+d.id})); await pushShipment(d.id); } },
@@ -591,8 +621,9 @@ document.addEventListener('click', async e => {
     if (a === 'thumb') return void ($('#main').src = el.src);
     if (a === 'share') return await share(prod(d.id), d.s, '', priceFor(prod(d.id), await store(d.s)));
     if (a === 'soc') return await share(prod(d.id), S.profile.slug, d.n, d.price);
-    if (a === 'copystore') return await copy(location.href.split('#')[0] + '#/store/' + S.profile.slug);
+    if (a === 'copystore') return await copy(siteBase() + '#/store/' + S.profile.slug);
     if (a === 'csv') return await downloadCsv();
+    if (a === 'shipest') return await shipEstimate(el);
     if (a === 'add') { addCart(d.id, d.s); saveCart(); return chrome(); }
     el.disabled = true;
     await actions[a](d);
@@ -626,7 +657,33 @@ document.addEventListener('input', e => {
 });
 
 
+
+async function myDues() { if (!S.user || !sb) return []; const {data} = await sb.rpc('my_dues'); return data || []; }
+const duesBox = dues => dues.length ? `<div class="box" style="background:#ffe9e9;border:2px solid #d33"><h3>⚠️ Unpaid instalment dues</h3><p>${dues.map(d => `Order <b>${esc(d.order_no || '#' + d.order_id)}</b>: <b>${inr(d.remaining)}</b> pending`).join('<br>')}</p><p>You cannot place new orders until these are paid. Please contact us${S.settings.whatsapp ? ` on WhatsApp: <a target="_blank" rel="noopener" href="https://wa.me/${String(S.settings.whatsapp).replace(/\D/g, '')}?text=${encodeURIComponent('Hi, I want to clear my pending instalment dues.')}">Message us</a>` : ''}.</p></div>` : '';
+
 const verifyForm = email => `<form id="verify" class="box"><h3>📧 Enter the code sent to your email</h3><p>We sent a 6-digit code to <b>${esc(email)}</b>. Check Spam too.</p><input type="hidden" name="email" value="${esc(email)}">${field('code','6-digit code','','required inputmode="numeric" pattern="[0-9]{6,8}" maxlength="8" autocomplete="one-time-code"')}<button class="teal">Verify and continue</button><button type="button" class="alt" data-a="resend" data-email="${esc(email)}">Send the code again</button></form>`;
+
+
+const EST_PINS = [['Kochi (Kerala)','682001'], ['Bengaluru','560001'], ['Chennai','600001'], ['Mumbai','400001'], ['Delhi','110001'], ['Kolkata','700001']];
+async function shipEstimate(btn) {
+  const f = $('#product'), out = $('#shipest-out'); if (!f || !out) return;
+  const n = x => Number(f.querySelector(`[name=${x}]`)?.value) || 0;  // not f.elements[x]: 'length' there is the field count
+  const volumetric = n('length') * n('breadth') * n('height') / 5000;  // couriers charge the larger of real and volume weight
+  const weight = Math.max(0.5, n('weight'), Math.round(volumetric * 100) / 100), value = Math.max(1, n('price'));
+  btn.disabled = true; out.innerHTML = '⏳ Checking couriers…';
+  try {
+    const rows = await Promise.all(EST_PINS.map(async ([place, pin]) => {
+      const ask = cod => fn('calculate-shipping', {estimate:true, delivery_postcode:pin, weight, cod, declared_value:value}).catch(e => ({error:e.message}));
+      const [pre, cod] = await Promise.all([ask(false), ask(true)]);
+      const show = r => r.error ? '⚠️' : !r.serviceable ? 'not available' : inr(r.rate);
+      return {place, pre, cod, line:`<tr><td>${place}</td><td>${show(pre)}</td><td>${show(cod)}</td></tr>`};
+    }));
+    const ok = rows.map(r => r.pre.rate).filter(Number.isFinite);
+    const avg = ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : 0;
+    out.innerHTML = `<p>Chargeable weight: <b>${weight} kg</b>${volumetric > n('weight') ? ' (size is larger than the weight)' : ''}</p>${table(['To','Prepaid','COD'], rows.map(r => r.line))}${ok.length ? `<p>Average prepaid shipping: <b>${inr(avg)}</b> · highest: <b>${inr(Math.max(...ok))}</b>. If you offer free delivery, keep your profit above this.</p>` : '<p>Could not get rates. Check the Shiprocket secrets and that calculate-shipping is deployed.</p>'}`;
+  } catch (e) { out.innerHTML = '⚠️ ' + esc(e.message); }
+  finally { btn.disabled = false; }
+}
 
 const forms = {
   login: async (d, f) => {
@@ -666,6 +723,8 @@ const forms = {
   rzpkeys: async d => { await q(sb.rpc('set_razorpay_keys', {p_key_id:d.key_id.trim(), p_key_secret:d.key_secret.trim()})); toast('Keys saved ✅'); },
   shopset: async d => { await q(sb.from('settings').update({free_delivery:!!d.free_delivery, shiprocket_enabled:!!d.shiprocket_enabled, installments_enabled:!!d.installments_enabled, whatsapp:d.whatsapp ? '91' + d.whatsapp : '', ship_fee:+d.ship_fee, free_above:+d.free_above, return_days:+d.return_days}).eq('id', 1)); await loadBase(); toast('Saved ✅'); },
   payset: async d => { await q(sb.from('settings').update({online_enabled:!!d.online, pay_link:d.pay_link.trim()}).eq('id', 1)); await loadBase(); toast('Saved ✅'); },
+  addslide: async (d, f) => { const file = f.elements.file.files[0]; if (!file) throw new Error('Choose an image');
+    await q(sb.from('banners').insert({image:await upload(file, 'banners'), link:(d.link || '').trim(), sort:(S.banners || []).length + 1})); await loadBase(); toast('Banner added ✅'); },
   banner: async (d, f) => { const file = f.elements.file.files[0];
     const row = {banner_title:d.banner_title, banner_text:d.banner_text};
     if (d.remove) row.banner_image = '';
